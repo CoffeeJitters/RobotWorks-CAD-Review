@@ -1,12 +1,12 @@
 # RobotWorks CAD Review
 
-An experimental **local desktop CAD review** application. Select native STEP components, organize visibility, ask short questions, and create isolated editable CAD drafts. WebGL display meshes come from checked native OCCT B-reps. The app does not convert images to CAD, promise engineering feasibility, or certify manufacturing.
+An experimental **local desktop CAD viewer**. Inspect native STEP components, organize visibility, paint a localized surface region, and share only the current selection with an authorized local client. View separate validated CAD revisions and export native STEP. The application contains no model inference, AI login, voice capture, engineering prompt editor, or agent runner.
 
 ## Start on Windows
 
-Requirements: Node.js 22+, Python 3.12, Chrome or Edge, and the Python packages in requirements.txt. An existing compatible environment can be used. No Node packages are needed. The optional official Codex CLI is only needed for AI questions and editing; no API key integration is provided.
+Requirements: Node.js 22+, Python 3.12, Chrome or Edge, and the Python packages in requirements.txt. No Node packages are needed. No API credentials or network services are required to use the viewer.
 
-In this source directory, open PowerShell:
+Open PowerShell in this source directory:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -16,11 +16,11 @@ $env:ROBOTWORKS_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
 node launcher.mjs
 ```
 
-The original synthetic fixture is generated locally from code. Nothing is downloaded as CAD data. If a dedicated window does not open, open http://127.0.0.1:4387/ in a local browser. For direct startup, use `node server.mjs`, then open that URL. Stop the server with Ctrl+C if started in the foreground. Set `PORT` to change ports (e.g. 4399). The launcher honors this setting, `ROBOTWORKS_BROWSER` (a local Chrome/Edge executable), and `ROBOTWORKS_PYTHON` (a local Python executable); optional `ROBOTWORKS_PYDEPS` points Python to existing packages. Only loopback is supported; do not expose the server externally.
+The optional original synthetic fixture is generated locally from code. If the dedicated window does not open, use http://127.0.0.1:4387/ in a local browser. For foreground startup, use `node server.mjs`, then open the URL; Ctrl+C stops that server. Set `PORT` to another unused loopback port if a different workspace is already running. The launcher honors `ROBOTWORKS_BROWSER`, `ROBOTWORKS_PYTHON`, and optional `ROBOTWORKS_PYDEPS`. Do not expose the local server externally.
 
-### Import your own local models
+## Import your own local models
 
-Export each B-rep component as a STEP file in **millimetres and common assembly coordinates**. This is a component collection import, not automatic segmentation of a single assembly STEP file. Create a local source folder containing `manifest.json` and `parts/<component_id>.step`. A manifest example:
+Export each B-rep component as a STEP file in **millimetres and common assembly coordinates**. This is a component collection import, not automatic segmentation of one arbitrary assembly STEP. Create a local source folder with `manifest.json` and `parts/<component_id>.step`. For example:
 
 ```json
 {
@@ -29,33 +29,56 @@ Export each B-rep component as a STEP file in **millimetres and common assembly 
 }
 ```
 
-Each stable ID must be unique. Colors: graphite, dark, steel, motor, brass, rubber, white; color does not establish material. The explicit `printed` flag is the authoritative print/hardware classification; role, stock and provisional are labels. The import copies only declared STEP parts and those metadata fields, checks validity, builds native assembly STEP and generates display tessellations. It never overwrites an existing seed. Use user-owned/authorized data only.
+The explicit `printed` flag is authoritative. The import copies only declared STEP parts and metadata, checks native validity, builds an assembly and generates its display mesh. It never overwrites an existing seed. Use user-owned/authorized data only. Colors: graphite, dark, steel, motor, brass, rubber, white; color does not establish material.
 
 ```powershell
 .\.venv\Scripts\python.exe import_model.py MyAssembly .\my-local-input
 ```
 
-Restart the local server to discover newly registered seeds. Re-import with a **new ID** for a changed baseline.
+Restart the local server to discover newly imported seeds. Use a **new ID** for a changed baseline.
 
-## Review workflow
+## View and select
 
-- Orbit with left drag; pan with right/middle/Shift drag; zoom with wheel. Fit, Front, Top and Iso views are provided. Pick a component by exact display ID. Use the organized component tree: printed category first, hardware types grouped by naming; uncertain types fall under Other hardware. Expand/collapse arrows, tri-state visibility checkboxes, row hide/show, isolation and the independent printed-only filter. Hidden printed pieces sort to the top, preserving author order within each group.
-- **H** hides and deselects the selected part. Clicking a component automatically shows a concise local description from its name and CAD role; **E** refreshes that description. Hold R and move the pointer over a visible component to paint a localized surface region; release R to stop. The cyan overlay uses actual display mesh triangles, with sampled millimetre-space hit positions, not native B-rep face IDs. Clear region resets it; changing selection/revision clears it. Region context is saved only when you explicitly create an Edit draft. Shortcuts do not apply inside text inputs or with modifiers.
-- Component descriptions are local and use no AI inference. Share current selection locally is on initially; turn it off at any time. It keeps only the current selection/painted-region snapshot in volatile server memory, with exact revision/component/hash, camera and timestamp, never prompt text or audio. Clearing, deselection, revision changes, and disabling sharing invalidate it. Authorized local clients can use the loopback current-selection endpoint with the current review token; it has no external forwarding and never creates drafts or model calls. Data is marked stale after ten minutes. The former Ask interface is hidden, with its existing local question/history storage and read-only backend retained for compatibility.
-- **Edit** enters a distinct draft. Speak or type feedback, choose constraints, and create a separate native revision draft. Cancel a pending job before execution; cancellation is retained in local audit history. Completed revisions can be revisited or undone without deletion.
-- With the optional synthetic `DemoFixture`, select `P01_demo_plate`, create a draft in Edit, then Run bounded CAD demo. The deterministic demo cuts one fixed 6 mm cylinder through the plate; it does not interpret natural language and uses no model.
-- For live AI: install the official Codex CLI and point `CODEX_BIN` to it if not detected. Run `node signin.mjs` to initiate official ChatGPT login yourself, then Connect local agent. The app does not collect passwords or API keys. It inherits the local Codex default model, does not guarantee an exact model version, and requires confirmation before each live run. Live requests consume applicable ChatGPT plan usage and may transmit question context or selected draft data to the official service. Only submit data you have permission to share. No separate paid API is integrated. Authenticated arbitrary AI execution has not been end-to-end verified; no guarantee of model/tool availability. The bridge uses an official local app-server with approval refusal and read-only/isolated workspace boundaries. Do not treat an experimental agent sandbox as a security boundary for hostile files or prompts.
-- Windows: type directly, or focus the field and press Win+H yourself for OS voice typing. The optional `build-voice.ps1` builds the helper if Windows .NET/System.Speech is available; its capability check does not open the microphone. Local recognition may fail and the app falls back to Win+H (Windows may use online speech settings). Microphone recording is not automatic.
-- Native revision files are rebuilt/reopened and changed-pair overlaps tested. Successful geometry revisions load automatically. Exact Boolean overlap checks are limited to changed component pairs; an overlap is reported, not a fabrication approval. Export STEP downloads the active assembly.
+- Drag to orbit; right/middle or Shift drag to pan; wheel zoom. Fit / Front / Top / Iso. Click a visible part for a brief local description and its stable native component ID.
+- Browse the organized component tree: printed category first, hardware grouped by named type, uncertain types in Other hardware. Group arrows, tri-state visibility checkboxes, individual hide/show, isolate, and an independent printed-only filter. Individually hidden printed components sort first, preserving source order within each bucket.
+- **H** hides the selected component. **Shift+H** restores the latest eligible individually hidden component (H or row Hide). This does not undo group/isolate hides or override the printed-only filter; filtered hardware is skipped. The individual hide stack resets on Show all, isolation, model/revision change, and page reload. **E** refreshes the local component description.
+- Hold **R** and move over a visible surface to paint a region. Release R to stop. The cyan overlay is geometry-anchored to selected display triangles. Hit positions use native millimetre coordinates; triangle indices do not identify original CAD faces. Clear region or change selection/revision to reset. Shortcuts do not apply inside text entry.
+- **Share current selection locally** is on by default. It keeps only the current selection/painted-region snapshot in volatile server memory, with exact revision/component/hash, camera and timestamp. No prompt text, voice, or audio is collected. Turning it off, clearing selection, or changing revisions invalidates the snapshot. A snapshot older than ten minutes is marked stale. This does not create a draft or initiate model execution.
 
-## Data and safety
+## Local client interoperability
 
-Local models under seeds/, local jobs/, revisions/, state.json and browser storage/profile are private working data and ignored by Git. Never commit private CAD, STEP, meshes, donor models, transcripts, credentials, profiles or logs. The public source includes only code/docs; no private model or binary dependencies are distributed.
+The loopback server accepts read-only selection requests from authorized local clients using the current review token:
 
-This experimental app checks nominal solid validity and selected geometric conditions, not strength, joint motion, safety, interference over all configurations, electrical clearance, fit of real parts, or printability. Do not fabricate from a result until qualified independently.
+```powershell
+$s = Invoke-RestMethod http://127.0.0.1:4387/api/state
+$selection = Invoke-RestMethod http://127.0.0.1:4387/api/current-selection -Headers @{'X-Review-Token'=$s.token}
+# Use $selection.selection, ageMs, stale, checkedAt locally. Do not log the token.
+```
 
-**License:** no license has been selected for this source release. Public visibility alone does not grant permission to reuse or redistribute it. Dependencies have their own terms; install them from their official distribution channels.
+The app has no built-in editing runner. An authorized local workflow can prepare revised native component files and explicitly publish a separate checked revision:
 
+1. Create `local-incoming/<staging-id>/manifest.json` and `parts/<component_id>.step`, using a full component collection in common assembly coordinates. Use stable identifiers for unchanged parts. The staging ID must contain only letters, digits, underscores or hyphens. Prepare a different folder for each attempt; the originals are never overwritten.
+2. Obtain the intended parent revision from local state and submit that staging ID to the localhost endpoint. The server copies only declared STEP parts into a distinct validation workspace, rebuilds/reopens the native assembly, retests changed component-pair overlaps, confirms seed integrity, and commits a new revision only after the native validation succeeds. Staged source remains untouched. Do not point the server at arbitrary directories.
+3. The committed revision appears in Revisions, automatically visible if its parent was current. Undo selects the parent without deleting files.
 
-### Smoke test (disposable synthetic instance only)
-Run make_demo.py in a clean copy, start the server on an unused loopback port, set ROBOTWORKS_SMOKE_ORIGIN to its origin (for example http://127.0.0.1:4399), and run node tests/smoke.mjs. It creates and undoes a fixed synthetic demo revision and tests cancellation; it performs no AI inference. Never run this against production data. Use a different port when another CAD Review instance is running.
+```powershell
+$s = Invoke-RestMethod http://127.0.0.1:4387/api/state
+$parent = $s.active.($s.base)
+$body = @{ parentRevision=$parent; stagingId='my-staging-id'; label='New nominal review revision' } | ConvertTo-Json
+Invoke-RestMethod http://127.0.0.1:4387/api/local-revision -Method Post -Headers @{Origin='http://127.0.0.1:4387';'X-Review-Token'=$s.token} -ContentType 'application/json' -Body $body
+```
+
+The local revision route has no model runner or arbitrary command path. It depends only on the local native CAD toolchain. Legacy execution/draft endpoints are disabled; any previously saved local drafts remain archived, unchanged. Export STEP downloads the active native assembly. Positive overlaps are reported for review, not proof of manufacturability.
+
+## Smoke test
+
+Run only in a fresh disposable source copy with locally generated synthetic data. Start the server on an unused port, set `ROBOTWORKS_SMOKE_ORIGIN` to that origin, and run `node tests/smoke.mjs`. The test prepares one fixed synthetic 6 mm plate opening using a local CAD utility and publishes/undoes it through the local API. It checks that native assembly validation and protected selection work. Do not use it against production data.
+
+## Data and limitations
+
+Local seeds/, local-incoming/, local-work/, revisions/, state.json, old jobs/, and browser/profile data are private runtime working data and ignored by Git. No private geometry, STEP assets, donor CAD, transcripts, credentials, binaries, or logs belong in source control.
+
+This is an experimental nominal CAD review tool. It does not certify strength, motion, electrical clearance, real hardware fit, assembly safety, fabrication, or printability.
+
+**License:** No license has been selected. Public source visibility alone does not grant permission to reuse or redistribute it. Dependencies have their own terms.
+

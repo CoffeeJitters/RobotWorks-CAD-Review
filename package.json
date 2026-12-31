@@ -3,13 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Experimental local native CAD review and revision interface",
+  "description": "Experimental local native CAD viewer and validated revision interface",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "start": "node server.mjs",
-    "desktop": "node launcher.mjs",
-    "sign-in": "node signin.mjs"
+    "desktop": "node launcher.mjs"
   }
 }

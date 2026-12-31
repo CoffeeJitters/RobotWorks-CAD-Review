@@ -33,3 +33,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
+
+local-incoming/
+local-work/
+legacy-ai-archive/
