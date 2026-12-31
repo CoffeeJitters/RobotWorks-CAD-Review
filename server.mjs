@@ -25,6 +25,7 @@ async function save(){let snapshot=JSON.parse(JSON.stringify(state));saveChain=s
 function publicState(){return {workspaceTag:WORKSPACE_TAG,bases:BASES,base:state.base,active:state.active,history:Object.values(state.revisions),jobs:Object.values(state.jobs).map(({id,base,parent,component,createdAt,status,revision,region})=>({id,base,parent,component,createdAt,status,revision,region})),publishBusy,token:TOKEN}}
 function run(exe,args,cwd,opts={}){return new Promise((resolve,reject)=>{let c=spawn(exe,args,{cwd,env:{...process.env,PYTHONPATH:PP},windowsHide:true,shell:false,stdio:['ignore','pipe','pipe']});let out='',error='',timer=setTimeout(()=>{c.kill();reject(Error('Process timed out; draft retained'))},opts.timeout||120000);c.stdout.on('data',x=>out=(out+x).slice(-15000));c.stderr.on('data',x=>error=(error+x).slice(-8000));c.on('error',e=>{clearTimeout(timer);reject(e)});c.on('exit',code=>{clearTimeout(timer);code===0?resolve(out):reject(Error((error||out||'Process failed').slice(-1500)))})})}
 async function py(args,cwd=ROOT,timeout=180000){return run(PY,[path.join(ROOT,'cad_tools.py'),...args],cwd,{timeout})}
+function boundedView(input){const axis=['X','Y','Z'].includes(input?.sectionAxis)?input.sectionAxis:'Z',p=Number(input?.sectionPositionMm),e=Number(input?.explodePercent),o=input?.displayOffsetMm;return {section:input?.section===true,sectionAxis:axis,sectionPositionMm:Number.isFinite(p)&&Math.abs(p)<1e6?p:0,sectionFlipped:input?.sectionFlipped===true,explodePercent:Number.isFinite(e)?Math.min(100,Math.max(0,e)):0,displayOffsetMm:Array.isArray(o)&&o.length===3&&o.every(x=>Number.isFinite(x)&&Math.abs(x)<1e6)?o:[0,0,0]}}
 function boundedCamera(input){let out={};for(const k of ['azimuth','elevation','distance','target']){let x=input?.[k];if(k==='target'&&Array.isArray(x)&&x.length===3&&x.every(Number.isFinite))out[k]=x;else if(k!=='target'&&Number.isFinite(x))out[k]=x}return out}
 function currentMatch(revision){return state.active[state.base]===revision&&state.revisions[revision]?.base===state.base}
 function clearCurrentSelection(){currentSelection=null;selectionOwner=null;selectionEpoch++}
@@ -42,7 +43,7 @@ async function publishSelection(v){
  }
  // The latest browser sequence and active revision still must match after asynchronous metadata read.
  if(selectionEpoch!==epoch||selectionSequences.get(v.client)!==v.sequence||!currentMatch(v.revision))return {accepted:false,staleSequence:true};
- currentSelection={timestamp:now(),base:r.base,revision:r.id,component:c.id,nativePartSha256:c.sha256,label:c.label,role:c.role,printed:c.printed,stock:c.stock,provisional:c.provisional,boundsMm:c.bbox,dimensionsMm:c.bbox[1].map((x,i)=>x-c.bbox[0][i]),volumeMm3:c.volume_mm3,nativeSolids:c.native_solids,camera:boundedCamera(v.camera),region};
+ currentSelection={timestamp:now(),base:r.base,revision:r.id,component:c.id,nativePartSha256:c.sha256,label:c.label,role:c.role,printed:c.printed,stock:c.stock,provisional:c.provisional,boundsMm:c.bbox,dimensionsMm:c.bbox[1].map((x,i)=>x-c.bbox[0][i]),volumeMm3:c.volume_mm3,nativeSolids:c.native_solids,camera:boundedCamera(v.camera),viewMode:boundedView(v.viewMode),region};
  return {accepted:true,timestamp:currentSelection.timestamp,component:c.id,hasRegion:!!region};
 }
 async function readCurrentSelection(){
