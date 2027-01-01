@@ -1,9 +1,9 @@
 {
   "name": "robotworks-cad-review",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Experimental local native CAD viewer and validated revision interface",
+  "description": "Experimental local CAD review, editing and validated revision interface",
   "engines": {
     "node": ">=22"
   },

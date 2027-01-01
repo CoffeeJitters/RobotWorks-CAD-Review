@@ -1,9 +1,9 @@
 import http from 'node:http';import path from 'node:path';import fs from 'node:fs/promises';import {createReadStream} from 'node:fs';import {spawn} from 'node:child_process';import crypto from 'node:crypto';import {fileURLToPath} from 'node:url';
 const ROOT=path.dirname(fileURLToPath(import.meta.url)), PORT=Number(process.env.PORT||4387), HOST='127.0.0.1', ORIGIN='http://'+HOST+':'+PORT;
 const PY=process.env.ROBOTWORKS_PYTHON||'python', PP=process.env.ROBOTWORKS_PYDEPS||process.env.PYTHONPATH||'';
-let BASES=[];const TOKEN=crypto.randomBytes(20).toString('hex'),WORKSPACE_TAG=crypto.createHash('sha256').update(ROOT).digest('hex').slice(0,24);
+let BASES=[];const VALID=/^[A-Za-z0-9_+.\-]{1,160}$/;const TOKEN=crypto.randomBytes(20).toString('hex'),WORKSPACE_TAG=crypto.createHash('sha256').update(ROOT).digest('hex').slice(0,24);
 const now=()=>new Date().toISOString();const read=async p=>JSON.parse((await fs.readFile(p,'utf8')).replace(/^\uFEFF/,''));const write=async(p,x)=>{const tmp=p+'.tmp';await fs.writeFile(tmp,JSON.stringify(x,null,2));await fs.rename(tmp,p)};
-let state,publishBusy=false,saveChain=Promise.resolve(),currentSelection=null,selectionEpoch=0,selectionOwner=null;const selectionSequences=new Map();
+let state,publishBusy=false,stretchBusy=false,saveChain=Promise.resolve(),currentSelection=null,selectionEpoch=0,selectionOwner=null;const selectionSequences=new Map();
 function err(status,m){let e=Error(m);e.status=status;return e}
 async function seedIntegrity(){
  let out={};for(const base of BASES){let p=path.join(ROOT,'seeds',base),meta=await read(path.join(p,'mesh.json'));for(const c of meta.components){const hash=crypto.createHash('sha256').update(await fs.readFile(path.join(p,'parts',c.id+'.step'))).digest('hex');if(hash!==c.sha256)throw Error('Immutable seed integrity check failed: '+base+' / '+c.id)}out[base]=crypto.createHash('sha256').update(await fs.readFile(path.join(p,'assembly.step'))).digest('hex');}return out;
@@ -20,9 +20,10 @@ async function init(){
  // Interrupted work is never retried or inferred. Preserve its draft and metadata.
  for(const j of Object.values(state.jobs))if(['running','queued-run'].includes(j.status)){j.status='interrupted';j.detail='Previous app session ended. Draft retained; inspect before retrying.'}
  await save();
+ await initSpecs();
 }
 async function save(){let snapshot=JSON.parse(JSON.stringify(state));saveChain=saveChain.catch(()=>{}).then(()=>write(path.join(ROOT,'state.json'),snapshot));await saveChain}
-function publicState(){return {workspaceTag:WORKSPACE_TAG,bases:BASES,base:state.base,active:state.active,history:Object.values(state.revisions),jobs:Object.values(state.jobs).map(({id,base,parent,component,createdAt,status,revision,region})=>({id,base,parent,component,createdAt,status,revision,region})),publishBusy,token:TOKEN}}
+function publicState(){return {workspaceTag:WORKSPACE_TAG,bases:BASES,base:state.base,active:state.active,history:Object.values(state.revisions),jobs:Object.values(state.jobs).map(({id,base,parent,component,createdAt,status,revision,region})=>({id,base,parent,component,createdAt,status,revision,region})),publishBusy:publishBusy||stretchBusy,token:TOKEN,specSignature:specSignature(state.active[state.base])}}
 function run(exe,args,cwd,opts={}){return new Promise((resolve,reject)=>{let c=spawn(exe,args,{cwd,env:{...process.env,PYTHONPATH:PP},windowsHide:true,shell:false,stdio:['ignore','pipe','pipe']});let out='',error='',timer=setTimeout(()=>{c.kill();reject(Error('Process timed out; draft retained'))},opts.timeout||120000);c.stdout.on('data',x=>out=(out+x).slice(-15000));c.stderr.on('data',x=>error=(error+x).slice(-8000));c.on('error',e=>{clearTimeout(timer);reject(e)});c.on('exit',code=>{clearTimeout(timer);code===0?resolve(out):reject(Error((error||out||'Process failed').slice(-1500)))})})}
 async function py(args,cwd=ROOT,timeout=180000){return run(PY,[path.join(ROOT,'cad_tools.py'),...args],cwd,{timeout})}
 function boundedView(input){const axis=['X','Y','Z'].includes(input?.sectionAxis)?input.sectionAxis:'Z',p=Number(input?.sectionPositionMm),e=Number(input?.explodePercent),o=input?.displayOffsetMm;return {section:input?.section===true,sectionAxis:axis,sectionPositionMm:Number.isFinite(p)&&Math.abs(p)<1e6?p:0,sectionFlipped:input?.sectionFlipped===true,explodePercent:Number.isFinite(e)?Math.min(100,Math.max(0,e)):0,displayOffsetMm:Array.isArray(o)&&o.length===3&&o.every(x=>Number.isFinite(x)&&Math.abs(x)<1e6)?o:[0,0,0]}}
@@ -59,7 +60,7 @@ async function componentContext(v){
  const camera={};for(const k of ['azimuth','elevation','distance','target']){let x=v.camera?.[k];if(Number.isFinite(x))camera[k]=x;else if(Array.isArray(x)&&x.length<=4&&x.every(Number.isFinite))camera[k]=x;}
  return {assembly:r.base,revision:r.id,selected:info(c),camera,constraints:String(v.constraints||'').slice(0,2500),assembly_components:m.components.map(info),geometryValidation:r.validation,limits:'Measured CAD bounds and volumes are nominal. Exact interface fit, loading, operation, fabrication and physical performance are not established unless specifically verified. Material is not inferred from UI color.'};
 }
-async function publishLocalRevision(v){
+async function publishLocalRevision(v,strictStretch=false,strictContour=null,strictDelete=null,strictFree=null){
  if(publishBusy)throw err(409,'A local CAD publication is validating. Wait for completion.');
  const parent=state.revisions[v.parentRevision];if(!parent)throw err(400,'Valid parent revision required');
  const id=String(v.stagingId||'');if(!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(id))throw err(400,'Invalid local staging ID');
@@ -79,33 +80,208 @@ async function publishLocalRevision(v){
    total+=pStat.size;if(total>512*1024*1024)throw err(413,'Staged model too large');await fs.copyFile(p,path.join(work,'parts',name+'.step'));
   }
   await write(path.join(work,'manifest.json'),manifest);
+  const profile=path.join(source,'mechanical_profile.json');let profileStat;try{profileStat=await fs.lstat(profile)}catch(e){if(e.code!=='ENOENT')throw e}
+  if(profileStat){if(!profileStat.isFile()||profileStat.isSymbolicLink()||profileStat.size>262144)throw err(400,'Invalid mechanical profile file');await fs.copyFile(profile,path.join(work,'mechanical_profile.json'))}
+  if(strictStretch)for(const name of ['stretch_recipe.json','stretch_report.json']){const f=path.join(source,name),st=await fs.lstat(f);if(!st.isFile()||st.isSymbolicLink()||st.size>262144)throw err(400,'Invalid stretch artifact');await fs.copyFile(f,path.join(work,name))}
+  let shapeArtifact=false;try{let f=path.join(source,'shape_recipe.json'),st=await fs.lstat(f);if(!st.isFile()||st.isSymbolicLink()||st.size>262144)throw err(400,'Invalid parametric recipe');await fs.copyFile(f,path.join(work,'shape_recipe.json'));shapeArtifact=true}catch(e){if(e.code!=='ENOENT')throw e}
+  if(strictFree){const f=path.join(source,'free_pull_report.json'),st=await fs.lstat(f);if(!st.isFile()||st.isSymbolicLink()||st.size>262144)throw err(400,'Invalid free-pull report');await fs.copyFile(f,path.join(work,'free_pull_report.json'))}
+  if(strictContour){const f=path.join(source,'contour_report.json'),st=await fs.lstat(f);if(!st.isFile()||st.isSymbolicLink()||st.size>65536)throw err(400,'Invalid contour report');await fs.copyFile(f,path.join(work,'contour_report.json'))}
   await py(['export',work,'--parent',revFolder(parent.id),'--rebuild']);const val=await read(path.join(work,'validation.json')),m=await read(path.join(work,'mesh.json'));if(!val.nativeValid||!val.assemblyReopened||!m.components.length)throw err(400,'Native geometry validation failed');
+  if(shapeArtifact){const q=await read(path.join(work,'shape_recipe.json'));if(q.version!==1||Object.keys(q.hashes||{}).length!==m.components.length||m.components.some(c=>q.hashes[c.id]!==c.sha256))throw err(400,'Parametric native hash mismatch');if(!val.changedPairs||(!strictFree&&val.changedPairs.overlap_count)||val.changedPairs.unresolved.length)throw err(400,'Parametric candidate collision or unresolved intersection; previous revision retained');}
+  if(strictFree){if(!val.changedPairs||val.changedPairs.unresolved.length||val.changed.length!==1||val.changed[0]!==strictFree||val.removed.length)throw err(400,'Free pull affected unexpected CAD components');}
+  if(strictDelete){if(val.changed.length||val.removed.length!==1||val.removed[0]!==strictDelete)throw err(400,'Delete affected unexpected CAD components');}
+  if(strictContour){if(!val.changedPairs||val.changedPairs.overlap_count||val.changedPairs.unresolved.length||val.changed.length!==1||val.changed[0]!==strictContour||val.removed.length)throw err(400,'Contour edit touched other parts or introduced a clash');}
+  if(strictStretch&&(!val.changedPairs||val.changedPairs.overlap_count||val.changedPairs.unresolved.length||val.changed.length!==1||val.removed.length))throw err(400,'Stretch changed other parts or introduced a clash');
   let original=await seedIntegrity();for(const b of BASES)if(original[b]!==state.seedHashes[b])throw err(409,'Original seed integrity changed; not publishing');
   let next=parent.base+'-r'+Date.now().toString(36)+'-'+crypto.randomBytes(2).toString('hex');await fs.rename(work,path.join(ROOT,'revisions',next));state.revisions[next]={id:next,base:parent.base,parent:parent.id,createdAt:now(),label,validation:val,localPublication:true};
   if(state.active[parent.base]===parent.id){if(state.base===parent.base)clearCurrentSelection();state.active[parent.base]=next}await save();return {revision:next,parent:parent.id,validation:val};
  }catch(e){if(e.status)throw e;throw err(400,'Local publication failed; original and staged source retained. '+String(e.message).slice(0,700))}finally{publishBusy=false}
 }
-const types={'.html':'text/html;charset=utf-8','.js':'text/javascript;charset=utf-8','.css':'text/css;charset=utf-8','.json':'application/json','.bin':'application/octet-stream','.step':'application/step'};
+// Engineering inputs are separate from immutable geometry revisions.
+const ARCHIVED_SPEC_FIELDS=[
+ ['Torque','servoModel','Servo model','text','Not specified',null,null,'Supply the actual actuator model'],
+ ['Torque','servoVoltageV','Servo supply (V)','number',6,0.1,100,'Nominal rating voltage; update stall rating if changed'],
+ ['Torque','stallNm','Stall torque (N m)','nullable',null,0.00001,100000,'Nominal stall rating, not continuous torque'],
+ ['Torque','stallLimitPct','Maximum stall use (%)','number',30,0.1,100,'User design limit'],
+ ['Torque','continuousNm','Verified continuous torque (N m)','nullable',null,0.00001,100000,'Blank until measured or supported by a rating'],
+ ['Torque','payloadG','Test payload (g)','number',50,0,100000,'Applied at defined payload point'],
+ ['Torque','loadFactor','Load multiplier','number',1,1,100,'1 = static gravity screen; higher is an assumed demand factor'],
+ ['Materials & strength','materialName','Printed material','text','PLA',null,null,'Actual print material'],
+ ['Materials & strength','printedDensity','Printed density (g/cm3)','number',1.24,0.01,30,'Nominal solid PLA density, not measured infill mass'],
+ ['Materials & strength','steelDensity','Steel density (g/cm3)','number',7.85,0.01,30,'Nominal'],
+ ['Materials & strength','brassDensity','Brass density (g/cm3)','number',8.5,0.01,30,'Nominal'],
+ ['Materials & strength','materialStrengthMpa','Material strength (MPa)','nullable',null,0.00001,10000,'Use tested directional printed-part strength, not generic bulk strength'],
+ ['Materials & strength','elasticModulusMpa','Elastic modulus (MPa)','nullable',null,0.00001,1000000,'Use measured/relevant print orientation value'],
+ ['Materials & strength','strengthSafetyFactor','Strength safety factor','number',2,1,100,'Strength divided by this factor'],
+ ['Materials & strength','maxDeflectionMm','Max allowable deflection (mm)','nullable',null,0.00001,1000,'Blank until specified'],
+ ['Materials & strength','printOrientation','Print / layer orientation','text','Not specified',null,null,'Recorded for future FEA and slicing; not automatically modeled'],
+ ['Printability','printerName','Printer','text','Not specified',null,null,'Optional printer model'],
+ ['Printability','bedXmm','Build X (mm)','number',256,1,10000,'Build envelope'],
+ ['Printability','bedYmm','Build Y (mm)','number',256,1,10000,'Build envelope'],
+ ['Printability','bedZmm','Build Z (mm)','number',256,1,10000,'Build envelope'],
+ ['Printability','nozzleMm','Nozzle (mm)','number',0.4,0.05,5,'Nominal installed nozzle'],
+ ['Printability','minWallMm','Minimum wall screen (mm)','number',0.8,0.05,100,'User design threshold'],
+ ['Printability','overhangDeg','Support overhang angle (degrees)','number',45,0,89.9,'Measured from horizontal support-facing normal screen'],
+ ['Printability','holeClearanceMm','Min diametral clearance (mm)','number',0.2,0,20,'Illustrative printing tolerance; not measured fit'],
+ ['Printability','layerHeightMm','Layer height (mm)','number',0.2,0.02,2,'Stored slicer setting; no slicing yet'],
+ ['Printability','infillPct','Infill (%)','number',20,0,100,'Stored assumed slicer setting; not included in strength'],
+ ['Printability','slicerProfile','Slicer profile','text','Not specified',null,null,'Profile name; actual slicer verification pending']
+].map(([group,key,label,type,defaultValue,min,max,note])=>({group,key,label,type,defaultValue,min,max,note}));
+// V12: only torque and mass estimation are exposed; archived values are retained.
+const MASS_KEYS=['printedDensity','steelDensity','brassDensity'];
+const SPEC_FIELDS=ARCHIVED_SPEC_FIELDS.filter(f=>f.group==='Torque'||MASS_KEYS.includes(f.key)).map(f=>{
+ if(!MASS_KEYS.includes(f.key))return f;
+ return {...f,group:'Torque mass assumptions',label:({printedDensity:'Printed-part density (g/cm3)',steelDensity:'Steel-part density (g/cm3)',brassDensity:'Brass-part density (g/cm3)'})[f.key],note:'Used solely to estimate part mass from CAD volume. Replace with measured mass assumptions when available.'}
+});
+
+let specOverrides={},specSaving=false;
+const SPEC_FILE=path.join(ROOT,'engineering-specs.json');
+function normalizeSpecPatch(patch,allowArchived=false){
+ if(!patch||Array.isArray(patch)||typeof patch!=='object')throw err(400,'Specs must be a field/value object');
+ let out={};for(const [key,v] of Object.entries(patch)){
+  const f=(allowArchived?ARCHIVED_SPEC_FIELDS:SPEC_FIELDS).find(x=>x.key===key);if(!f)throw err(400,'Unknown spec field: '+key);
+  if(f.type==='text'){if(typeof v!=='string'||v.length>120)throw err(400,'Invalid spec text: '+key);out[key]=v.trim();continue}
+  if(v===null&&f.type==='nullable'){out[key]=null;continue}
+  if(typeof v!=='number'||!Number.isFinite(v)||v<f.min||v>f.max)throw err(400,'Invalid spec value: '+key);
+  out[key]=v
+ }return out
+}
+async function initSpecs(){try{const raw=await read(SPEC_FILE);for(const [id,p] of Object.entries(raw))if(state.revisions[id])specOverrides[id]=normalizeSpecPatch(p,true)}catch(e){if(e.code!=='ENOENT')throw e}}
+function effectiveSpecs(revision){
+ const values=Object.fromEntries(SPEC_FIELDS.map(f=>[f.key,f.defaultValue]));
+ return {...values,...Object.fromEntries(Object.entries(specOverrides[revision]||{}).filter(([k])=>SPEC_FIELDS.some(f=>f.key===k)))}
+}
+function specSignature(revision){return crypto.createHash('sha256').update(JSON.stringify(effectiveSpecs(revision))).digest('hex')}
+function specsPayload(revision){if(!state.revisions[revision])throw err(404,'Unknown revision');return {revision,values:effectiveSpecs(revision),fields:SPEC_FIELDS,signature:specSignature(revision)}}
+async function saveSpecs(v){
+ if(!currentMatch(v.revision))throw err(409,'Active revision changed');if(specSaving||publishBusy||stretchBusy||validationJob?.status==='running')throw err(409,'Validation or publishing running; try again in a moment');
+ if(v.expectedSignature!==specSignature(v.revision))throw err(409,'Specs changed; load latest values before saving');
+ const patch=normalizeSpecPatch(v.values),revision=v.revision;
+ const next={...specOverrides,[revision]:{...(specOverrides[revision]||{}),...patch}};
+ // Reject cross-field inconsistencies that cannot describe a usable screen.
+ const values={...effectiveSpecs(revision),...patch};
+ if(values.stallNm!==null&&values.continuousNm!==null&&values.continuousNm>values.stallNm)throw err(400,'Continuous torque cannot exceed configured stall torque');
+ specSaving=true;try{await write(SPEC_FILE,next);specOverrides=next;validationJob=null;return specsPayload(revision)}finally{specSaving=false}
+}
+let validationJob=null;
+async function validateRevision(v){
+ if(!currentMatch(v.revision))throw err(409,'Active revision changed');
+ if(publishBusy||stretchBusy||specSaving)throw err(409,'CAD revision or engineering specs are being saved. Try after completion.');
+ const signature=specSignature(v.revision),specs=effectiveSpecs(v.revision);
+ if(validationJob?.revision===v.revision&&validationJob?.specSignature===signature)return validationJob;
+ if(validationJob?.status==='running')throw err(409,'Another validation is running.');
+ let job={revision:v.revision,specSignature:signature,status:'running'};validationJob=job;
+ py(['audit',revFolder(v.revision),'--specs-json',JSON.stringify(specs)],ROOT,300000).then(s=>{try{job.result=JSON.parse(s.trim().split(/\r?\n/).at(-1));job.status='complete'}catch(e){job.status='failed';job.message='Invalid audit result'}}).catch(e=>{job.status='failed';job.message=String(e.message).slice(0,250)});
+ return job;
+}
+async function stretchRecipe(revision){
+ if(!state.revisions[revision])throw err(404,'Unknown revision');
+ return null;
+}
+async function shapeRecipe(revision){
+ if(!state.revisions[revision])throw err(404,'Unknown revision');
+ return null;
+}
+async function applyStretch(v){throw err(400,'A model-specific stretch generator and validated local recipe are not included in the public source. Use Free pull or a separate authorized local native candidate.')}
+async function applyShape(v){throw err(400,'A model-specific parametric generator and validated local recipe are not included in the public source.')}
+async function applyContour(v){throw err(400,'A model-specific contour generator and validated local recipe are not included in the public source.')}async function deleteComponent(v){
+ if(!currentMatch(v.revision))throw err(409,'Active revision changed');
+ if(stretchBusy||publishBusy||specSaving||validationJob?.status==='running')throw err(409,'Another operation is running; wait for it to finish');
+ const source=revFolder(v.revision),m=await read(path.join(source,'manifest.json')),component=v.component;
+ if(typeof component!=='string'||!Object.hasOwn(m,component))throw err(400,'Select a valid CAD part first');
+ if(Object.keys(m).length<=1)throw err(400,'At least one component must remain in the CAD document');
+ if(!currentMatch(v.revision)||stretchBusy||publishBusy||specSaving||validationJob?.status==='running')throw err(409,'Revision or operation changed');
+ stretchBusy=true;const stagingId='delete-'+Date.now().toString(36)+'-'+crypto.randomBytes(3).toString('hex'),stage=path.join(ROOT,'local-incoming',stagingId);
+ try{
+  const parentMesh=await read(path.join(source,'mesh.json'));const remaining=Object.fromEntries(Object.entries(m).filter(([k])=>k!==component));
+  await fs.mkdir(path.join(stage,'parts'),{recursive:true});
+  for(const n of Object.keys(remaining))await fs.copyFile(path.join(source,'parts',n+'.step'),path.join(stage,'parts',n+'.step'));
+  await write(path.join(stage,'manifest.json'),remaining);
+  const q=await shapeRecipe(v.revision);
+  if(q){delete q.revision;delete q.hashes[component];q.incomplete=true;q.edits=q.edits.filter(e=>!e.components.includes(component)).map(e=>({...e,distal:e.distal.filter(n=>n!==component)}));await write(path.join(stage,'shape_recipe.json'),q)}
+  if(!currentMatch(v.revision))throw err(409,'Revision changed');
+  const previous={...effectiveSpecs(v.revision)},out=await publishLocalRevision({parentRevision:v.revision,stagingId,label:'Deleted '+(parentMesh.components.find(c=>c.id===component)?.label||component)},false,null,component);
+  const next={...specOverrides,[out.revision]:previous};await write(SPEC_FILE,next);specOverrides=next;validationJob=null;return {...out,deleted:component};
+ }catch(e){if(e.status)throw e;throw err(400,'Delete not committed; parent preserved. '+String(e.message).slice(-500))}finally{stretchBusy=false}
+}
+async function applyFreePull(v){
+ if(!currentMatch(v.revision))throw err(409,'Active revision changed');
+ if(stretchBusy||publishBusy||specSaving||validationJob?.status==='running')throw err(409,'Another operation is running; wait for it to finish');
+ const source=revFolder(v.revision),m=await read(path.join(source,'mesh.json')),c=m.components.find(x=>x.id===v.component),ops=v.ops;
+ const vec=a=>Array.isArray(a)&&a.length===3&&a.every(x=>typeof x==='number'&&Number.isFinite(x)&&Math.abs(x)<100000);
+ if(!c||!c.printed||c.native_solids!==1||!Array.isArray(ops)||!ops.length||ops.length>12||ops.some(o=>!o||!vec(o.axis)||Math.hypot(...o.axis)<.5||!vec(o.grab)||!vec(o.delta)||Math.hypot(...o.delta)<.05||Math.hypot(...o.delta)>1000||typeof o.influence!=='number'||o.influence<.05||o.influence>1))throw err(400,'Invalid free pull operation; select one printed native component');
+ if(!currentMatch(v.revision)||stretchBusy||publishBusy||specSaving||validationJob?.status==='running')throw err(409,'Revision or operation changed');
+ stretchBusy=true;const stagingId='freepull-'+Date.now().toString(36)+'-'+crypto.randomBytes(3).toString('hex'),stage=path.join(ROOT,'local-incoming',stagingId);
+ try{
+  await run(PY,[path.join(ROOT,'free_pull_candidate.py'),'--source',source,'--stage',stage,'--component',c.id,'--ops',JSON.stringify(ops)],ROOT,{timeout:360000});
+  if(!currentMatch(v.revision))throw err(409,'Revision changed; candidate retained');
+  const report=await read(path.join(stage,'free_pull_report.json')),previous={...effectiveSpecs(v.revision)};
+  const out=await publishLocalRevision({parentRevision:v.revision,stagingId,label:'Free pull | '+c.label},false,null,null,c.id);
+  const next={...specOverrides,[out.revision]:previous};await write(SPEC_FILE,next);specOverrides=next;validationJob=null;return {...out,report};
+ }catch(e){if(e.status)throw e;throw err(400,'Free pull not applied. '+String(e.message).slice(-600))}finally{stretchBusy=false}
+}
+// Local sketch snapshots are annotations, never CAD geometry or uploaded externally.
+const SKETCH_ROOT=path.join(ROOT,'sketches');
+let sketchChain=Promise.resolve();
+function sketchKey(revision){if(!state.revisions[revision])throw err(404,'Unknown sketch revision');return revision}
+async function getSketch(revision){
+ const id=sketchKey(revision);try{return await read(path.join(SKETCH_ROOT,id+'.json'))}catch(e){if(e.code==='ENOENT')return null;throw e}
+}
+async function saveSketch(v){
+ const revision=sketchKey(v.revision),strokes=v.strokes;
+ if(!Array.isArray(strokes)||strokes.length>100)throw err(400,'Sketch has too many strokes');
+ let pointCount=0;const clean=strokes.map(stroke=>{
+  if(!stroke||typeof stroke.color!=='string'||!/^#[0-9a-f]{6}$/i.test(stroke.color)||!Number.isFinite(stroke.width)||stroke.width<1||stroke.width>20||!Array.isArray(stroke.points)||stroke.points.length<1||stroke.points.length>2000)throw err(400,'Invalid sketch stroke');
+  pointCount+=stroke.points.length;
+  const points=stroke.points.map(q=>{if(!Array.isArray(q)||q.length!==2||q.some(n=>!Number.isFinite(n)||n<0||n>1))throw err(400,'Invalid sketch point');return q});
+  return {color:stroke.color,width:stroke.width,points}
+ });if(pointCount>25000)throw err(400,'Sketch point budget exceeded');
+ const camera=boundedCamera(v.camera);if(!Number.isFinite(camera.azimuth)||!Number.isFinite(camera.elevation)||!Number.isFinite(camera.distance)||!camera.target)throw err(400,'Sketch view missing');
+ const aspect=Number(v.aspect);if(!Number.isFinite(aspect)||aspect<.2||aspect>8)throw err(400,'Invalid sketch aspect');
+ const image=String(v.image||'');if(!image.startsWith('data:image/png;base64,')||image.length>3000000)throw err(400,'Invalid or oversized sketch snapshot');
+ const png=Buffer.from(image.slice(22),'base64');if(png.length<24||png.length>2100000||!png.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))throw err(400,'Invalid PNG snapshot');
+ const width=png.readUInt32BE(16),height=png.readUInt32BE(20);if(width<16||height<16||width>1800||height>1800)throw err(400,'Sketch image dimensions invalid');
+ const visibility=Array.isArray(v.hiddenIds)?v.hiddenIds.filter(x=>typeof x==='string'&&VALID.test(x)).slice(0,500):[];
+ const info={revision,camera,aspect,strokes:clean,hiddenIds:visibility,printedOnly:v.printedOnly===true,viewMode:boundedView(v.viewMode),savedAt:now(),pointCount,strokeCount:clean.length,width,height,imageUrl:'/api/sketch-image?revision='+encodeURIComponent(revision)};
+ // Serialize writes so a completed snapshot and its vector data remain aligned.
+ await (sketchChain=sketchChain.catch(()=>{}).then(async()=>{await fs.mkdir(SKETCH_ROOT,{recursive:true});const rootStat=await fs.lstat(SKETCH_ROOT);if(!rootStat.isDirectory()||rootStat.isSymbolicLink())throw err(400,'Invalid sketch storage');let img=path.join(SKETCH_ROOT,revision+'.png'),tmp=img+'.tmp';await fs.writeFile(tmp,png);await fs.rename(tmp,img);await write(path.join(SKETCH_ROOT,revision+'.json'),info)}));
+ return {savedAt:info.savedAt,revision,strokeCount:info.strokeCount,pointCount,imageUrl:info.imageUrl}
+}
+const types={'.html':'text/html;charset=utf-8','.js':'text/javascript;charset=utf-8','.css':'text/css;charset=utf-8','.json':'application/json','.bin':'application/octet-stream','.step':'application/step','.png':'image/png'};
 async function file(res,p){let stat=await fs.stat(p);if(!stat.isFile())throw err(404,'Not found');res.setHeader('Content-Type',types[path.extname(p)]||'application/octet-stream');res.setHeader('Content-Length',stat.size);res.setHeader('Cache-Control','no-store');createReadStream(p).pipe(res)}
 function json(res,x,status=200){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(x))}
-async function body(req){if(req.headers.origin!==ORIGIN||req.headers['x-review-token']!==TOKEN)throw err(403,'Local request origin/token required');if(!String(req.headers['content-type']).startsWith('application/json'))throw err(415,'JSON required');let s='';for await(const c of req){s+=c;if(s.length>50000)throw err(413,'Body too large')}try{return JSON.parse(s||'{}')}catch{throw err(400,'Invalid JSON')}}
+async function body(req,limit=50000){if(req.headers.origin!==ORIGIN||req.headers['x-review-token']!==TOKEN)throw err(403,'Local request origin/token required');if(!String(req.headers['content-type']).startsWith('application/json'))throw err(415,'JSON required');let s='';for await(const c of req){s+=c;if(s.length>limit)throw err(413,'Body too large')}try{return JSON.parse(s||'{}')}catch{throw err(400,'Invalid JSON')}}
 const server=http.createServer(async(req,res)=>{try{
  if(req.headers.host!==HOST+':'+PORT)throw err(403,'Loopback Host required');const u=new URL(req.url,ORIGIN),p=u.pathname;
  res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'");
  if(req.method==='GET'){
   if(p==='/api/state')return json(res,publicState());
+  if(p==='/api/specs')return json(res,specsPayload(u.searchParams.get('revision')||state.active[state.base]));
+  if(p==='/api/shape')return json(res,{recipe:await shapeRecipe(u.searchParams.get('revision')||state.active[state.base])});
+  if(p==='/api/stretch'){const r=await stretchRecipe(u.searchParams.get('revision')||state.active[state.base]);return json(res,{recipe:r?.payload||null})}
+  if(p==='/api/sketch')return json(res,{sketch:await getSketch(u.searchParams.get('revision')||state.active[state.base])});
+  if(p==='/api/sketch-image'){const id=sketchKey(u.searchParams.get('revision')||state.active[state.base]);return file(res,path.join(SKETCH_ROOT,id+'.png'))}
   if(p==='/api/current-selection'){if(req.headers['x-review-token']!==TOKEN||(req.headers.origin&&req.headers.origin!==ORIGIN))throw err(403,'Local review token required');return json(res,await readCurrentSelection())}
+  
   const match=/^\/model\/([A-Za-z0-9_-]+)\/(mesh\.json|mesh\.bin|assembly\.step|validation\.json)$/.exec(p);
   if(match){if(match[2]==='assembly.step')res.setHeader('Content-Disposition','attachment; filename="'+match[1]+'.step"');return file(res,path.join(revFolder(match[1]),match[2]));}
   let names={'/':'index.html','/app.js':'app.js','/style.css':'style.css'};if(names[p])return file(res,path.join(ROOT,'public',names[p]));throw err(404,'Not found');
  }
- if(req.method!=='POST')throw err(405,'Method');let v=await body(req);
+ if(req.method!=='POST')throw err(405,'Method');let v=await body(req,p==='/api/sketch'?4000000:50000);
  if(p==='/api/selection-context')return json(res,await publishSelection(v));
  if(p==='/api/component-facts')return json(res,{kind:'local',context:await componentContext(v)});
- if(p==='/api/local-revision')return json(res,await publishLocalRevision(v),201);
- if(p==='/api/select-base'){if(!BASES.includes(v.base))throw err(400,'Unknown base');clearCurrentSelection();state.base=v.base;await save();return json(res,publicState())}
- if(p==='/api/revision'){let r=state.revisions[v.id];if(!r)throw err(404,'Unknown revision');clearCurrentSelection();state.active[r.base]=r.id;state.base=r.base;await save();return json(res,publicState())}
- if(p==='/api/undo'){let r=state.revisions[state.active[state.base]];if(!r.parent)throw err(409,'Already original revision');clearCurrentSelection();state.active[state.base]=r.parent;await save();return json(res,publicState())}
+ if(p==='/api/validate')return json(res,await validateRevision(v));
+ if(p==='/api/specs')return json(res,await saveSpecs(v));
+ if(p==='/api/local-revision'){if(stretchBusy)throw err(409,'Stretch is publishing');return json(res,await publishLocalRevision(v),201)}
+ if(p==='/api/free-pull')return json(res,await applyFreePull(v),201);
+ if(p==='/api/delete-component')return json(res,await deleteComponent(v),201);
+ if(p==='/api/shape/contour')return json(res,await applyContour(v),201);
+ if(p==='/api/shape/apply')return json(res,await applyShape(v),201);
+ if(p==='/api/stretch/apply')return json(res,await applyStretch(v),201);
+ if(p==='/api/sketch')return json(res,await saveSketch(v));
+ if(p==='/api/select-base'){if(stretchBusy||publishBusy)throw err(409,'CAD publication in progress');if(!BASES.includes(v.base))throw err(400,'Unknown base');clearCurrentSelection();state.base=v.base;await save();return json(res,publicState())}
+ if(p==='/api/revision'){if(stretchBusy||publishBusy)throw err(409,'CAD publication in progress');let r=state.revisions[v.id];if(!r)throw err(404,'Unknown revision');clearCurrentSelection();state.active[r.base]=r.id;state.base=r.base;await save();return json(res,publicState())}
+ if(p==='/api/undo'){if(stretchBusy||publishBusy)throw err(409,'CAD publication in progress');let r=state.revisions[state.active[state.base]];if(!r.parent)throw err(409,'Already original revision');clearCurrentSelection();state.active[state.base]=r.parent;await save();return json(res,publicState())}
  if(['/api/ask','/api/connect-agent','/api/voice','/api/win-voice','/api/feedback','/api/run','/api/cancel-draft'].includes(p))throw err(410,'Legacy execution controls removed. Archived drafts are retained.');
  throw err(404,'Unknown endpoint');
  }catch(e){if(!res.headersSent)json(res,{error:String(e.message).slice(0,1600)},e.status||500);else res.end()}

@@ -32,7 +32,7 @@ def import_model(model_id, source, *, allow_demo=False):
                 raise ValueError('Missing native STEP part: ' + name)
             if not isinstance(spec.get('printed'), bool):
                 raise ValueError('Each component requires an explicit boolean printed flag: ' + name)
-            clean[name] = {k: spec[k] for k in ('role', 'color', 'printed', 'stock', 'provisional') if k in spec}
+            clean[name] = {k: spec[k] for k in ('role', 'color', 'printed', 'stock', 'provisional', 'label') if k in spec}
             clean[name].setdefault('role', 'custom')
             clean[name].setdefault('color', 'graphite')
             clean[name].setdefault('stock', False)
@@ -44,6 +44,14 @@ def import_model(model_id, source, *, allow_demo=False):
             shutil.copyfile(part, work / 'parts' / (name + '.step'))
         jsonwrite(work / 'manifest.json', clean)
         export(work, rebuild=True)
+        profile = src / 'mechanical_profile.json'
+        if profile.is_file() and not profile.is_symlink() and profile.stat().st_size <= 262144:
+            q = jsonread(profile)
+            hashes = {c['id']: c['sha256'] for c in jsonread(work / 'mesh.json')['components']}
+            if q.get('version') != 1 or q.get('hashes') != hashes:
+                raise ValueError('Mechanical profile does not match imported native hashes.')
+            q.pop('motion_evidence', None); q.pop('assembly_evidence', None)
+            jsonwrite(work / 'mechanical_profile.json', q)
         # Atomic rename; destination must not exist.
         os.rename(work, target)
     print('Imported', model_id, 'as immutable native components. Restart the local server to discover it.')

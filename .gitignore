@@ -37,3 +37,21 @@ Thumbs.db
 local-incoming/
 local-work/
 legacy-ai-archive/
+
+# Revision-bound engineering inputs and local annotations
+engineering-specs.json
+engineering-specs.json.tmp
+measurement-circle-index.json
+mechanical_profile*.json
+stretch_recipe*.json
+shape_recipe*.json
+sketches/
+desktop-webview-data/
+headless-*-profile/
+public/arm-reference.png
+*.bak
+*.staged.exe
+.desktop-sdk/
+
+headless-*-profile-*/
+
